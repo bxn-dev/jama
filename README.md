@@ -1,26 +1,39 @@
-# mailarchive
+mailarchive - mailing list archive
+==================================
 
-A suckless mailing list archive server. It is written in ISO C99 and runs as
-CGI behind a web server, like cgit. It has a threaded index and a separate page
-for each message. It needs no database, JavaScript, or IMAP server.
+mailarchive turns mail files into a threaded HTML archive. It runs as a CGI
+program with one page per message or writes the whole archive to a single HTML
+file. It needs no database, JavaScript, or IMAP server.
 
-## Build
+Requirements
+------------
 
-```sh
-make
-make test
-```
+To build mailarchive, you need an ISO C99 compiler and `make`. To serve it as
+CGI, you need a web server with CGI support.
 
-## Serve a Maildir with Apache
+Installation
+------------
 
-Install the binary and create a manifest with one absolute message path per
-line. Include only messages you intend to publish. Run these commands as a
-user who can write to `/srv/archive` and read the Maildir:
+Run `make` to build `mailarchive` and `make test` to check both output modes.
+For the Apache example below, install the binary outside the web root:
 
 ```sh
 install -d /srv/archive
 install -m 755 mailarchive /srv/archive/mailarchive
+```
 
+Preparing the archive
+---------------------
+
+Make a list with one absolute path to a mail file per line. Each file must
+contain one message. The example uses `cur` and `new` from a public Maildir.
+Run it as a user who can read the Maildir and write to `/srv/archive`.
+
+> [!IMPORTANT]
+> List only messages you intend to publish. Keep the Maildir and the path list
+> outside the web root.
+
+```sh
 (
     set -e
     list=$(mktemp /srv/archive/messages.XXXXXX)
@@ -32,23 +45,24 @@ install -m 755 mailarchive /srv/archive/mailarchive
 )
 ```
 
-Keep `/srv/archive` and the Maildir outside the web root. The Apache user must
-be able to traverse the directories, execute the binary, and read the manifest
-and messages.
+Regenerate the list when messages are added, moved, or removed.
+
+Running mailarchive
+-------------------
 
 Include [the Apache 2.4 example](examples/apache.conf) in your virtual host.
-Enable the modules listed in the example.
-Run `apachectl configtest` before reloading Apache. Open `/archive` on that
-host to browse the public threads. Regenerate the manifest when messages are
-added or moved.
+Enable the modules named in the example. The web server user must be able to
+traverse the directories, execute the binary, and read the list and messages.
+Run `apachectl configtest` before reloading Apache. Then open `/archive`.
 
-For another CGI-capable web server, run the binary as a CGI program and set
-`MAILARCHIVE_LIST` to the absolute path of the manifest.
+With another web server, run `mailarchive` as CGI and set `MAILARCHIVE_LIST`
+to the absolute path of the list.
 
-## Export static HTML
-
-The same manifest can produce one HTML page without CGI:
+For static HTML, pass the same list on standard input and open `index.html`:
 
 ```sh
 ./mailarchive < /srv/archive/messages > index.html
 ```
+
+Both modes show only supported inline plain-text bodies. HTML parts and
+attachments are not shown.
