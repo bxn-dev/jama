@@ -17,6 +17,7 @@ struct text {
 
 struct mail {
 	char *path, *h[HEADERS], *anchor;
+	long start, end;
 	size_t parent, child, next, seen;
 };
 
@@ -39,7 +40,7 @@ die(const char *s)
 {
 	if (cgi_pending)
 		response("500 Internal Server Error");
-	fprintf(stderr, "mailarchive: %s\n", s);
+	fprintf(stderr, "jama: %s\n", s);
 	exit(EXIT_FAILURE);
 }
 
@@ -153,13 +154,12 @@ headers(FILE *f, char **h, long left)
 }
 
 static FILE *
-openmail(const char *path, char **h)
+openmail(const char *path)
 {
 	FILE *f = fopen(path, "rb");
 
 	if (!f)
 		die(path);
-	headers(f, h, -1);
 	return f;
 }
 
@@ -343,7 +343,7 @@ position(FILE *f)
 	long pos = ftell(f);
 
 	if (pos < 0)
-		die("cannot locate MIME part");
+		die("cannot locate mail data");
 	return pos;
 }
 
@@ -351,7 +351,108 @@ static void
 seek(FILE *f, long pos)
 {
 	if (fseek(f, pos, SEEK_SET))
-		die("cannot seek to MIME part");
+		die("cannot seek to mail data");
+}
+
+static int
+mboxsep(FILE *f, long *at)
+{
+	const char *s;
+	int c;
+
+	/* shortcut: mboxrd delimiters only; add a separate reader for Content-Length variants. */
+	for (;;) {
+		c = getc(f);
+		s = "From ";
+		if (c == 'F') {
+			*at = position(f) - 1;
+			for (; *s && c == *s; s++)
+				c = getc(f);
+		}
+		while (c != '\n' && c != EOF)
+			c = getc(f);
+		if (c == EOF) {
+			if (ferror(f))
+				die("cannot read mbox");
+			if (!*s)
+				die("unterminated mbox separator");
+			*at = position(f);
+			return 0;
+		}
+		if (!*s)
+			return 1;
+	}
+}
+
+static struct mail *
+addmail(struct mail *m, size_t *n, size_t *cap, FILE *f, char *path, long start, long end)
+{
+	if (*n == *cap)
+		m = grow(m, cap, sizeof *m);
+	m[*n] = (struct mail){.path = path, .start = start, .end = end};
+	headers(f, m[*n].h, end < 0 ? -1 : end - start);
+	++*n;
+	return m;
+}
+
+static struct mail *
+load(struct mail *m, size_t *n, size_t *cap, char *path)
+{
+	long start, end, resume;
+	int mbox = !strncmp(path, "mbox:", 5), more;
+	FILE *f;
+
+	if (mbox)
+		memmove(path, path + 5, strlen(path + 5) + 1);
+	f = openmail(path);
+	if (!mbox)
+		m = addmail(m, n, cap, f, path, 0, -1);
+	else {
+		more = mboxsep(f, &end);
+		if (end)
+			die("mbox must begin with a From separator");
+		if (!more)
+			free(path);
+		while (more) {
+			start = position(f);
+			more = mboxsep(f, &end);
+			resume = position(f);
+			if (start == end)
+				die("empty message in mbox");
+			seek(f, start);
+			m = addmail(m, n, cap, f, path, start, end);
+			if (more)
+				seek(f, resume);
+		}
+	}
+	if (fclose(f))
+		die("read failed");
+	return m;
+}
+
+static int
+bodybyte(FILE *f, long *left, int *bol)
+{
+	int c = byte(f, left), probe;
+	long pos, rest;
+	const char *s;
+
+	/* Strip one mboxrd quote before transfer decoding. */
+	if (*bol > 0 && c == '>') {
+		pos = position(f);
+		rest = *left;
+		do {
+			probe = byte(f, &rest);
+		} while (probe == '>');
+		for (s = "From "; *s && probe == *s; s++)
+			probe = byte(f, &rest);
+		seek(f, pos);
+		if (!*s)
+			c = byte(f, left);
+	}
+	if (*bol >= 0)
+		*bol = c == '\n';
+	return c;
 }
 
 static int
@@ -411,14 +512,14 @@ decoded(FILE *out, int c, int latin1)
 }
 
 static int
-body(FILE *f, FILE *out, char **h, long end, unsigned depth)
+body(FILE *f, FILE *out, char **h, long end, int mbox, unsigned depth)
 {
 	static const char b64[] =
 		"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 	char mark[73] = "--", charset[32], *part[HEADERS];
 	const char *enc = h[ENCODING], *type = h[TYPE], *p;
 	long start, stop, resume, left;
-	int c, a, b, latin1, found;
+	int c, a, b, latin1, found, bol = mbox ? 1 : -1;
 	unsigned bits = 0, v = 0;
 
 	if (h[DISPOSITION] && !token(h[DISPOSITION], "inline"))
@@ -439,7 +540,7 @@ body(FILE *f, FILE *out, char **h, long end, unsigned depth)
 				break;
 			seek(f, start);
 			headers(f, part, stop - start);
-			found = body(f, out, part, stop, depth + 1);
+			found = body(f, out, part, stop, mbox, depth + 1);
 			freeheaders(part);
 			if (found)
 				return 1;
@@ -471,26 +572,26 @@ body(FILE *f, FILE *out, char **h, long end, unsigned depth)
 			}
 		}
 	} else if (token(enc, "quoted-printable")) {
-		c = byte(f, &left);
+		c = bodybyte(f, &left, &bol);
 		while (c != EOF) {
 			if (c == '=') {
-				a = byte(f, &left);
-				b = (a == '\r' || hex(a) >= 0) ? byte(f, &left) : EOF;
+				a = bodybyte(f, &left, &bol);
+				b = (a == '\r' || hex(a) >= 0) ? bodybyte(f, &left, &bol) : EOF;
 				if (hex(a) >= 0 && hex(b) >= 0)
 					decoded(out, 16 * hex(a) + hex(b), latin1);
 				else if (a != '\n' && !(a == '\r' && b == '\n')) {
 					escape(out, '=');
 					if (a != EOF)
 						decoded(out, a, latin1);
-					c = b != EOF ? b : byte(f, &left);
+					c = b != EOF ? b : bodybyte(f, &left, &bol);
 					continue;
 				}
 			} else
 				decoded(out, c, latin1);
-			c = byte(f, &left);
+			c = bodybyte(f, &left, &bol);
 		}
 	} else
-		while ((c = byte(f, &left)) != EOF)
+		while ((c = bodybyte(f, &left, &bol)) != EOF)
 			decoded(out, c, latin1);
 	fputs("</pre>\n", out);
 	return 1;
@@ -540,7 +641,7 @@ page(int cgi, const char *title)
 	    "style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'\">");
 	fputs("<title>", stdout);
 	text(title);
-	puts(" | Mailing list archive</title><style>"
+	puts(" | Jama</title><style>"
 	    "body{margin:0 auto;max-width:76rem;padding:1rem;font:1rem/1.45 "
 	    "system-ui,sans-serif;color:#20242a;background:#fff;overflow-wrap:anywhere}"
 	    "header{font-weight:bold;font-size:1.35rem;margin-bottom:.6rem}"
@@ -553,7 +654,7 @@ page(int cgi, const char *title)
 	    "article{border-top:1px solid #adb8c6;margin-top:1rem}"
 	    "pre{max-width:90ch;padding:.8rem;background:#f3f5f8;white-space:pre-wrap}"
 	    "@media(max-width:30rem){td,th{padding:.25rem;font-size:.875rem}}"
-	    "</style><header>Mailing list archive</header>");
+	    "</style><header>Jama - Just another mail archive</header>");
 	printf("<nav><a href=\"%s#threads\">Threads</a></nav><main>\n", cgi ? "?" : "");
 }
 
@@ -585,12 +686,15 @@ indexpage(struct mail *m, int cgi)
 }
 
 static void
-payload(const char *path, FILE *out)
+payload(const struct mail *m, FILE *out)
 {
 	char *h[HEADERS];
-	FILE *f = openmail(path, h);
+	FILE *f = openmail(m->path);
 
-	if (!body(f, out, h, -1, 0))
+	if (m->start)
+		seek(f, m->start);
+	headers(f, h, m->end < 0 ? -1 : m->end - m->start);
+	if (!body(f, out, h, m->end, m->end >= 0, 0))
 		fputs("<p>No supported inline plain-text body.</p>\n", out);
 	if (ferror(f) || fclose(f))
 		die("read failed");
@@ -623,7 +727,7 @@ message(struct mail *m, size_t i, FILE *prepared)
 		if (ferror(prepared))
 			die("cannot read temporary response");
 	} else
-		payload(m[i].path, stdout);
+		payload(&m[i], stdout);
 	puts("</article>");
 }
 
@@ -634,15 +738,14 @@ main(int argc, char **argv)
 	struct text path = {0};
 	size_t cap = 0, n = 1, i, selected = 0, depth = 0;
 	long left = -1;
-	FILE *f, *list = stdin, *prepared = NULL;
+	FILE *list = stdin, *prepared = NULL;
 	const char *method = getenv("REQUEST_METHOD"), *query = NULL, *manifest;
 	int cgi = method != NULL, head = cgi && !strcmp(method, "HEAD");
 
 	if (argc != 1) {
-		fprintf(stderr, "usage: find Maildir/cur Maildir/new -type f | LC_ALL=C sort | %s > index.html\n",
-		    argv[0]);
-		fputs("CGI: set MAILARCHIVE_LIST to a manifest containing one absolute mail path per line.\n",
-		    stderr);
+		fprintf(stderr, "usage: %s < manifest > index.html\n", argv[0]);
+		fputs("Manifest: one mail file path or mbox:/path per line.\n"
+		    "CGI: set MAILARCHIVE_LIST to the manifest path.\n", stderr);
 		return EXIT_FAILURE;
 	}
 	if (cgi) {
@@ -664,14 +767,8 @@ main(int argc, char **argv)
 			die("NUL in path list");
 		if (!*path.s)
 			continue;
-		if (n == cap)
-			m = grow(m, &cap, sizeof *m);
-		m[n] = (struct mail){.path = path.s};
+		m = load(m, &n, &cap, path.s);
 		path = (struct text){0};
-		f = openmail(m[n].path, m[n].h);
-		if (fclose(f))
-			die("read failed");
-		n++;
 	}
 	if (cgi && fclose(list))
 		die("cannot close MAILARCHIVE_LIST");
@@ -687,7 +784,7 @@ main(int argc, char **argv)
 		prepared = tmpfile();
 		if (!prepared)
 			die("cannot create temporary response");
-		payload(m[selected].path, prepared);
+		payload(&m[selected], prepared);
 		if (ferror(prepared) || fflush(prepared) || fseek(prepared, 0, SEEK_SET))
 			die("cannot write temporary response");
 	}
@@ -709,8 +806,10 @@ main(int argc, char **argv)
 	}
 	if (prepared && fclose(prepared))
 		die("cannot close temporary response");
-	for (i = 1; i < n; i++) {
-		free(m[i].path);
+	for (i = n - 1; i > 0; i--) {
+		/* Messages from one mailbox share the path. */
+		if (m[i].path != m[i - 1].path)
+			free(m[i].path);
 		free(m[i].anchor);
 		freeheaders(m[i].h);
 	}

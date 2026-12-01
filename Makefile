@@ -2,11 +2,11 @@
 CC = cc
 CFLAGS = -O2
 
-mailarchive: mailarchive.c
-	$(CC) $(CFLAGS) -std=c99 -pedantic-errors $(LDFLAGS) -o $@ mailarchive.c
+jama: jama.c
+	$(CC) $(CFLAGS) -std=c99 -pedantic-errors $(LDFLAGS) -o $@ jama.c
 
-test: mailarchive
+test: jama
 	sh test.sh
 
 clean:
-	rm -f mailarchive
+	rm -f jama

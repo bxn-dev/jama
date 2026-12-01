@@ -5,7 +5,7 @@ trap 'rm -rf "$tmp"' EXIT
 
 printf '%s\r\n' 'sUbJeCt: <Root> & news' 'Message-ID: <a>' \
 	'From: Alice <alice@example.org>' 'Date: Tue, 1 Dec 2026 10:00:00 +0000' \
-	'' '<b>Plain & safe</b>' 'From: not a separator' > "$tmp/root message"
+	'' '<b>Plain & safe</b>' 'From: not a separator' '>From standalone' > "$tmp/root message"
 cat > "$tmp/reply" <<'EOF'
 Subject: Reply
 Message-ID: <b>
@@ -74,7 +74,7 @@ EOF
 
 printf '%s\n' "$tmp/leaf" "$tmp/reply" "$tmp/root message" "$tmp/html" \
 	"$tmp/attachment" "$tmp/e" "$tmp/f" "$tmp/duplicate" "$tmp/multipart" |
-	./mailarchive > "$tmp/index.html"
+	./jama > "$tmp/index.html"
 sed -n 's/^<tr id="\([^"]*\)" style="--depth:\([0-9]*\)">.*/\1 \2/p' \
 	"$tmp/index.html" > "$tmp/threads"
 cat > "$tmp/expected" <<'EOF'
@@ -89,9 +89,10 @@ t8 0
 t-67 0
 EOF
 diff -u "$tmp/expected" "$tmp/threads"
-for text in '&lt;Root&gt; &amp; news' 'Alice &lt;alice@example.org&gt;' \
+for text in '<header>Jama - Just another mail archive</header>' \
+	'&lt;Root&gt; &amp; news' 'Alice &lt;alice@example.org&gt;' \
 	'Tue, 1 Dec 2026 10:00:00 +0000' '&lt;b&gt;Plain &amp; safe&lt;/b&gt;' \
-	'From: not a separator' '&lt;reply&gt; &amp; café' '&lt;leaf&gt;&amp;' \
+	'From: not a separator' '&gt;From standalone' '&lt;reply&gt; &amp; café' '&lt;leaf&gt;&amp;' \
 	'>Nested multipart</a>' 'Olá &amp; friends' \
 	'href="#m-62">Parent message' 'href="#t-61">Thread index'
 do
@@ -101,10 +102,10 @@ if grep -Eq 'OMIT-|<b>Plain|^--(inner|outer)' "$tmp/index.html"; then
 	exit 1
 fi
 
-printf '%s\n' "$tmp/root message" "$tmp/reply" | ./mailarchive > "$tmp/update"
+printf '%s\n' "$tmp/root message" "$tmp/reply" | ./jama > "$tmp/update"
 grep -Fq '<article id="m-61">' "$tmp/update"
-./mailarchive </dev/null | grep -Fq 'No messages.'
-if printf '%s\n' "$tmp/missing" | ./mailarchive > "$tmp/bad" 2>/dev/null; then
+./jama </dev/null | grep -Fq 'No messages.'
+if printf '%s\n' "$tmp/missing" | ./jama > "$tmp/bad" 2>/dev/null; then
 	exit 1
 fi
 test ! -s "$tmp/bad"
@@ -112,7 +113,7 @@ test ! -s "$tmp/bad"
 export MAILARCHIVE_LIST="$tmp/manifest"
 printf '%s\n' "$tmp/root message" "$tmp/reply" "$tmp/leaf" > "$MAILARCHIVE_LIST"
 
-REQUEST_METHOD=GET QUERY_STRING= ./mailarchive > "$tmp/cgi-index"
+REQUEST_METHOD=GET QUERY_STRING= ./jama > "$tmp/cgi-index"
 grep -q '^Status: 200 OK' "$tmp/cgi-index"
 grep -q '^Content-Type: text/html; charset=utf-8' "$tmp/cgi-index"
 grep -Fq 'href="?id=m-62">Reply' "$tmp/cgi-index"
@@ -121,7 +122,7 @@ if grep -Eq '<article|Plain &amp; safe|reply&gt; &amp;' "$tmp/cgi-index"; then
 	exit 1
 fi
 
-REQUEST_METHOD=GET QUERY_STRING=id=m-62 ./mailarchive > "$tmp/cgi-message"
+REQUEST_METHOD=GET QUERY_STRING=id=m-62 ./jama > "$tmp/cgi-message"
 grep -q '^Status: 200 OK' "$tmp/cgi-message"
 grep -Fq '<article id="m-62"><h1>Reply' "$tmp/cgi-message"
 grep -Fq 'href="?#t-62">Thread index' "$tmp/cgi-message"
@@ -131,20 +132,20 @@ if grep -Eq '<table|Plain &amp; safe|&lt;leaf&gt;' "$tmp/cgi-message"; then
 	exit 1
 fi
 
-REQUEST_METHOD=GET QUERY_STRING='id=m-not-found' ./mailarchive > "$tmp/cgi-missing"
+REQUEST_METHOD=GET QUERY_STRING='id=m-not-found' ./jama > "$tmp/cgi-missing"
 grep -q '^Status: 404 Not Found' "$tmp/cgi-missing"
 grep -Fq '<h1>Message not found</h1>' "$tmp/cgi-missing"
 
-REQUEST_METHOD=HEAD QUERY_STRING=id=m-62 ./mailarchive > "$tmp/cgi-head"
+REQUEST_METHOD=HEAD QUERY_STRING=id=m-62 ./jama > "$tmp/cgi-head"
 printf 'Status: 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\r\n' > "$tmp/cgi-headers"
 cmp "$tmp/cgi-headers" "$tmp/cgi-head"
 
-REQUEST_METHOD=POST QUERY_STRING= ./mailarchive > "$tmp/cgi-post"
+REQUEST_METHOD=POST QUERY_STRING= ./jama > "$tmp/cgi-post"
 grep -q '^Status: 405 Method Not Allowed' "$tmp/cgi-post"
 grep -q '^Allow: GET, HEAD' "$tmp/cgi-post"
 
 if REQUEST_METHOD=GET QUERY_STRING= MAILARCHIVE_LIST="$tmp/missing" \
-	./mailarchive > "$tmp/cgi-error" 2>/dev/null; then
+	./jama > "$tmp/cgi-error" 2>/dev/null; then
 	exit 1
 fi
 grep -q '^Status: 500 Internal Server Error' "$tmp/cgi-error"
@@ -153,7 +154,7 @@ printf 'Subject: Broken MIME\nMessage-ID: <z>\nContent-Type: multipart/mixed; bo
 	> "$tmp/broken"
 printf '%s\n' "$tmp/broken" >> "$MAILARCHIVE_LIST"
 for method in GET HEAD; do
-	if REQUEST_METHOD="$method" QUERY_STRING=id=m-7a ./mailarchive \
+	if REQUEST_METHOD="$method" QUERY_STRING=id=m-7a ./jama \
 		> "$tmp/cgi-broken" 2>/dev/null; then
 		exit 1
 	fi
@@ -161,3 +162,60 @@ for method in GET HEAD; do
 		> "$tmp/cgi-headers"
 	cmp "$tmp/cgi-headers" "$tmp/cgi-broken"
 done
+
+cat > "$tmp/list mailbox" <<'EOF'
+From list@example.org Tue Dec  1 10:00:00 2026
+Subject: Mailbox reply
+Message-ID: <mbox-reply>
+References: <a>
+Content-Type: multipart/mixed; boundary=plain
+
+--plain
+Content-Type: text/plain
+Content-Transfer-Encoding: quoted-printable
+
+>From quoted=20line
+>>From already quoted
+>From: not a separator
+=3EFrom encoded
+--plain--
+
+From list@example.org Tue Dec  1 10:10:00 2026
+Subject: Second mailbox message
+Message-ID: <mbox-second>
+
+>From second message
+
+From list@example.org Tue Dec  1 10:20:00 2026
+Subject: Third mailbox message
+Message-ID: <mbox-third>
+
+EOF
+printf 'Last line without a newline' >> "$tmp/list mailbox"
+: > "$tmp/empty"
+printf '%s\n' "mbox:$tmp/empty" "mbox:$tmp/list mailbox" "$tmp/root message" \
+	> "$MAILARCHIVE_LIST"
+./jama < "$MAILARCHIVE_LIST" > "$tmp/mbox-static"
+REQUEST_METHOD=GET QUERY_STRING= ./jama > "$tmp/mbox-index"
+REQUEST_METHOD=GET QUERY_STRING=id=m-6d626f782d7265706c79 ./jama > "$tmp/mbox-message"
+REQUEST_METHOD=GET QUERY_STRING=id=m-6d626f782d7365636f6e64 ./jama > "$tmp/mbox-second"
+for html in "$tmp/mbox-static" "$tmp/mbox-message"; do
+	grep -Fxq 'From quoted line' "$html"
+	grep -Fxq '&gt;From already quoted' "$html"
+	grep -Fxq '&gt;From: not a separator' "$html"
+	grep -Fxq '&gt;From encoded' "$html"
+done
+grep -Fxq 'From second message' "$tmp/mbox-second"
+grep -Fq 'Last line without a newline' "$tmp/mbox-static"
+grep -Fq 'id="t-6d626f782d7265706c79" style="--depth:1"' "$tmp/mbox-index"
+grep -q '^Status: 200 OK' "$tmp/mbox-message"
+grep -Fq 'href="?id=m-61">Parent message' "$tmp/mbox-message"
+if grep -Eq 'Last line|^From list@example\.org' "$tmp/mbox-second"; then
+	exit 1
+fi
+
+printf '%s\n' "mbox:$tmp/root message" > "$MAILARCHIVE_LIST"
+if REQUEST_METHOD=GET QUERY_STRING= ./jama > "$tmp/mbox-bad" 2>/dev/null; then
+	exit 1
+fi
+grep -q '^Status: 500 Internal Server Error' "$tmp/mbox-bad"
