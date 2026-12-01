@@ -1,4 +1,5 @@
 #include <assert.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,9 +25,20 @@ struct key {
 	size_t mail;
 };
 
+static int cgi_pending;
+
+static void
+response(const char *status)
+{
+	printf("Status: %s\r\nContent-Type: text/html; charset=utf-8\r\n\r\n", status);
+	cgi_pending = 0;
+}
+
 static void
 die(const char *s)
 {
+	if (cgi_pending)
+		response("500 Internal Server Error");
 	fprintf(stderr, "mailarchive: %s\n", s);
 	exit(EXIT_FAILURE);
 }
@@ -261,15 +273,15 @@ next(struct mail *m, size_t i, size_t *depth)
 }
 
 static void
-escape(int c)
+escape(FILE *out, int c)
 {
 	switch (c) {
-	case '&': fputs("&amp;", stdout); break;
-	case '<': fputs("&lt;", stdout); break;
-	case '>': fputs("&gt;", stdout); break;
+	case '&': fputs("&amp;", out); break;
+	case '<': fputs("&lt;", out); break;
+	case '>': fputs("&gt;", out); break;
 	default:
 		if (c >= ' ' || c == '\n' || c == '\r' || c == '\t')
-			putchar(c);
+			putc(c, out);
 	}
 }
 
@@ -277,7 +289,7 @@ static void
 text(const char *s)
 {
 	while (s && *s)
-		escape((unsigned char)*s++);
+		escape(stdout, (unsigned char)*s++);
 }
 
 static int
@@ -389,17 +401,17 @@ hex(int c)
 }
 
 static void
-decoded(int c, int latin1)
+decoded(FILE *out, int c, int latin1)
 {
 	if (latin1 && c >= 128) {
-		putchar(192 | (c >> 6));
-		putchar(128 | (c & 63));
+		putc(192 | (c >> 6), out);
+		putc(128 | (c & 63), out);
 	} else
-		escape(c);
+		escape(out, c);
 }
 
 static int
-body(FILE *f, char **h, long end, unsigned depth)
+body(FILE *f, FILE *out, char **h, long end, unsigned depth)
 {
 	static const char b64[] =
 		"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -427,7 +439,7 @@ body(FILE *f, char **h, long end, unsigned depth)
 				break;
 			seek(f, start);
 			headers(f, part, stop - start);
-			found = body(f, part, stop, depth + 1);
+			found = body(f, out, part, stop, depth + 1);
 			freeheaders(part);
 			if (found)
 				return 1;
@@ -446,7 +458,7 @@ body(FILE *f, char **h, long end, unsigned depth)
 	    !token(charset, "us-ascii"))))
 		return 0;
 	left = end < 0 ? -1 : end - position(f);
-	fputs("<pre>\n", stdout);
+	fputs("<pre>\n", out);
 	if (token(enc, "base64")) {
 		while ((c = byte(f, &left)) != EOF && c != '=') {
 			if (!c || !(p = strchr(b64, c)))
@@ -455,7 +467,7 @@ body(FILE *f, char **h, long end, unsigned depth)
 			bits += 6;
 			if (bits >= 8) {
 				bits -= 8;
-				decoded((int)((v >> bits) & 255), latin1);
+				decoded(out, (int)((v >> bits) & 255), latin1);
 			}
 		}
 	} else if (token(enc, "quoted-printable")) {
@@ -465,22 +477,22 @@ body(FILE *f, char **h, long end, unsigned depth)
 				a = byte(f, &left);
 				b = (a == '\r' || hex(a) >= 0) ? byte(f, &left) : EOF;
 				if (hex(a) >= 0 && hex(b) >= 0)
-					decoded(16 * hex(a) + hex(b), latin1);
+					decoded(out, 16 * hex(a) + hex(b), latin1);
 				else if (a != '\n' && !(a == '\r' && b == '\n')) {
-					escape('=');
+					escape(out, '=');
 					if (a != EOF)
-						decoded(a, latin1);
+						decoded(out, a, latin1);
 					c = b != EOF ? b : byte(f, &left);
 					continue;
 				}
 			} else
-				decoded(c, latin1);
+				decoded(out, c, latin1);
 			c = byte(f, &left);
 		}
 	} else
 		while ((c = byte(f, &left)) != EOF)
-			decoded(c, latin1);
-	puts("</pre>");
+			decoded(out, c, latin1);
+	fputs("</pre>\n", out);
 	return 1;
 }
 
@@ -495,86 +507,124 @@ subject(struct mail *m)
 	return s && *s ? s : "(No subject)";
 }
 
-static void
-anchor(struct mail *m, size_t i, int prefix)
+static char *
+anchor(const char *id, size_t i)
 {
-	const unsigned char *s = (const unsigned char *)m[i].anchor;
+	static const char digits[] = "0123456789abcdef";
+	const unsigned char *s;
+	char number[sizeof i * CHAR_BIT + 1];
+	struct text t = {0};
 
-	putchar(prefix);
-	/* shortcut: ID-less and duplicate messages have build-local anchors. */
-	if (!s)
-		printf("%zu", i);
-	else {
-		putchar('-');
-		while (*s)
-			printf("%02x", (unsigned)*s++);
+	/* shortcut: ID-less and duplicate messages use manifest positions. */
+	if (!id) {
+		snprintf(number, sizeof number, "%zu", i);
+		for (s = (const unsigned char *)number; *s; s++)
+			add(&t, *s);
+	} else {
+		add(&t, '-');
+		for (s = (const unsigned char *)id; *s; s++) {
+			add(&t, digits[*s >> 4]);
+			add(&t, digits[*s & 15]);
+		}
 	}
+	add(&t, '\0');
+	return t.s;
 }
 
 static void
-render(struct mail *m)
+page(int cgi, const char *title)
 {
-	size_t i, depth = 0;
-	char *h[HEADERS];
-	FILE *f;
-
 	puts("<!doctype html><html lang=\"en\"><meta charset=\"utf-8\">"
 	    "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
 	    "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; "
-	    "style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'\">"
-	    "<title>Mailing list archive</title><style>"
-	    ":root{color-scheme:light dark}body{max-width:76ch;margin:2rem auto;"
-	    "padding:0 1rem;font:1rem/1.5 system-ui,sans-serif;overflow-wrap:anywhere}"
-	    "ul{list-style:none;padding:0}li{margin-inline-start:min(calc(var(--depth)*1ch),25%)}"
-	    "article{border-top:1px solid;padding-block:1rem}pre{white-space:pre-wrap}"
-	    "</style><main><h1>Mailing list archive</h1><h2 id=\"threads\">Threads</h2>");
-	if (!m[0].child)
+	    "style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'\">");
+	fputs("<title>", stdout);
+	text(title);
+	puts(" | Mailing list archive</title><style>"
+	    "body{margin:0 auto;max-width:76rem;padding:1rem;font:1rem/1.45 "
+	    "system-ui,sans-serif;color:#20242a;background:#fff;overflow-wrap:anywhere}"
+	    "header{font-weight:bold;font-size:1.35rem;margin-bottom:.6rem}"
+	    "nav{background:#e8edf5;border-bottom:2px solid #305580;padding:.45rem .7rem}"
+	    "a{color:#174c89}h1{font-size:1.4rem}h2{font-size:1.2rem}"
+	    "table{width:100%;border-collapse:collapse;table-layout:fixed}"
+	    "th,td{text-align:left;vertical-align:top;padding:.35rem .5rem}"
+	    "th{background:#e8edf5}th:first-child{width:50%}tr:nth-child(even){background:#f3f5f8}"
+	    "td:first-child div{margin-inline-start:min(calc(var(--depth)*1ch),25%)}"
+	    "article{border-top:1px solid #adb8c6;margin-top:1rem}"
+	    "pre{max-width:90ch;padding:.8rem;background:#f3f5f8;white-space:pre-wrap}"
+	    "@media(max-width:30rem){td,th{padding:.25rem;font-size:.875rem}}"
+	    "</style><header>Mailing list archive</header>");
+	printf("<nav><a href=\"%s#threads\">Threads</a></nav><main>\n", cgi ? "?" : "");
+}
+
+static void
+indexpage(struct mail *m, int cgi)
+{
+	size_t i, depth = 0;
+
+	puts("<h1 id=\"threads\">Threads</h1>");
+	if (!m[0].child) {
 		puts("<p>No messages.</p>");
-	else
-		puts("<ul role=\"list\">");
+		return;
+	}
+	puts("<table><thead><tr><th scope=\"col\">Subject</th>"
+	    "<th scope=\"col\">From</th><th scope=\"col\">Date</th></tr></thead><tbody>");
 	for (i = m[0].child; i; i = next(m, i, &depth)) {
-		fputs("<li id=\"", stdout);
-		anchor(m, i, 't');
-		printf("\" style=\"--depth:%zu\">", depth);
+		printf("<tr id=\"t%s\" style=\"--depth:%zu\"><td><div>", m[i].anchor, depth);
 		if (depth)
 			fputs("<span aria-hidden=\"true\">&#8627; </span>", stdout);
-		fputs("<a href=\"#", stdout);
-		anchor(m, i, 'm');
-		fputs("\">", stdout);
+		printf("<a href=\"%sm%s\">", cgi ? "?id=" : "#", m[i].anchor);
 		text(subject(&m[i]));
-		fputs("</a> ", stdout);
+		fputs("</a></div></td><td>", stdout);
 		text(m[i].h[FROM]);
-		puts("</li>");
-	}
-	if (m[0].child)
-		puts("</ul>");
-	for (i = m[0].child; i; i = next(m, i, &depth)) {
-		fputs("<article id=\"", stdout);
-		anchor(m, i, 'm');
-		fputs("\"><h2>", stdout);
-		text(subject(&m[i]));
-		fputs("</h2><p>", stdout);
-		text(m[i].h[FROM]);
-		fputs("<br>", stdout);
+		fputs("</td><td>", stdout);
 		text(m[i].h[DATE]);
-		fputs("</p><p><a href=\"#", stdout);
-		anchor(m, i, 't');
-		fputs("\">Thread index</a>", stdout);
-		if (m[i].parent) {
-			fputs(" | <a href=\"#", stdout);
-			anchor(m, m[i].parent, 'm');
-			fputs("\">Parent message</a>", stdout);
-		}
-		puts("</p>");
-		f = openmail(m[i].path, h);
-		if (!body(f, h, -1, 0))
-			puts("<p>No supported inline plain-text body.</p>");
-		if (ferror(f) || fclose(f))
-			die("read failed");
-		freeheaders(h);
-		puts("</article>");
+		puts("</td></tr>");
 	}
-	puts("</main></html>");
+	puts("</tbody></table>");
+}
+
+static void
+payload(const char *path, FILE *out)
+{
+	char *h[HEADERS];
+	FILE *f = openmail(path, h);
+
+	if (!body(f, out, h, -1, 0))
+		fputs("<p>No supported inline plain-text body.</p>\n", out);
+	if (ferror(f) || fclose(f))
+		die("read failed");
+	freeheaders(h);
+}
+
+static void
+message(struct mail *m, size_t i, FILE *prepared)
+{
+	char buf[4096];
+	size_t n;
+	int cgi = prepared != NULL;
+	const char *heading = cgi ? "h1" : "h2";
+
+	printf("<article id=\"m%s\"><%s>", m[i].anchor, heading);
+	text(subject(&m[i]));
+	printf("</%s><p>", heading);
+	text(m[i].h[FROM]);
+	fputs("<br>", stdout);
+	text(m[i].h[DATE]);
+	printf("</p><p><a href=\"%s#t%s\">Thread index</a>", cgi ? "?" : "", m[i].anchor);
+	if (m[i].parent)
+		printf(" | <a href=\"%sm%s\">Parent message</a>", cgi ? "?id=" : "#",
+		    m[m[i].parent].anchor);
+	puts("</p>");
+	if (prepared) {
+		while ((n = fread(buf, 1, sizeof buf, prepared)))
+			if (fwrite(buf, 1, n, stdout) != n)
+				die("write failed");
+		if (ferror(prepared))
+			die("cannot read temporary response");
+	} else
+		payload(m[i].path, stdout);
+	puts("</article>");
 }
 
 int
@@ -582,18 +632,34 @@ main(int argc, char **argv)
 {
 	struct mail *m = NULL;
 	struct text path = {0};
-	size_t cap = 0, n = 1, i;
+	size_t cap = 0, n = 1, i, selected = 0, depth = 0;
 	long left = -1;
-	FILE *f;
+	FILE *f, *list = stdin, *prepared = NULL;
+	const char *method = getenv("REQUEST_METHOD"), *query = NULL, *manifest;
+	int cgi = method != NULL, head = cgi && !strcmp(method, "HEAD");
 
 	if (argc != 1) {
 		fprintf(stderr, "usage: find Maildir/cur Maildir/new -type f | LC_ALL=C sort | %s > index.html\n",
 		    argv[0]);
+		fputs("CGI: set MAILARCHIVE_LIST to a manifest containing one absolute mail path per line.\n",
+		    stderr);
 		return EXIT_FAILURE;
+	}
+	if (cgi) {
+		cgi_pending = 1;
+		if (!head && strcmp(method, "GET")) {
+			fputs("Allow: GET, HEAD\r\n", stdout);
+			response("405 Method Not Allowed");
+			return ferror(stdout) || fclose(stdout) ? EXIT_FAILURE : EXIT_SUCCESS;
+		}
+		query = getenv("QUERY_STRING");
+		manifest = getenv("MAILARCHIVE_LIST");
+		if (!manifest || !(list = fopen(manifest, "rb")))
+			die("cannot open MAILARCHIVE_LIST");
 	}
 	m = grow(m, &cap, sizeof *m);
 	m[0] = (struct mail){0};
-	while (line(stdin, &path, &left)) {
+	while (line(list, &path, &left)) {
 		if (memchr(path.s, 0, path.n - 1))
 			die("NUL in path list");
 		if (!*path.s)
@@ -607,11 +673,45 @@ main(int argc, char **argv)
 			die("read failed");
 		n++;
 	}
+	if (cgi && fclose(list))
+		die("cannot close MAILARCHIVE_LIST");
 	free(path.s);
 	thread(m, n);
-	render(m);
+	for (i = 1; i < n; i++) {
+		m[i].anchor = anchor(m[i].anchor, i);
+		if (query && !strncmp(query, "id=m", 4) && !strcmp(query + 4, m[i].anchor))
+			selected = i;
+	}
+	if (selected) {
+		/* Do not commit the CGI status until the MIME body has been read. */
+		prepared = tmpfile();
+		if (!prepared)
+			die("cannot create temporary response");
+		payload(m[selected].path, prepared);
+		if (ferror(prepared) || fflush(prepared) || fseek(prepared, 0, SEEK_SET))
+			die("cannot write temporary response");
+	}
+	if (cgi)
+		response(query && *query && !selected ? "404 Not Found" : "200 OK");
+	if (!head) {
+		page(cgi, selected ? subject(&m[selected]) : "Threads");
+		if (selected)
+			message(m, selected, prepared);
+		else if (query && *query)
+			puts("<h1>Message not found</h1>");
+		else {
+			indexpage(m, cgi);
+			if (!cgi)
+				for (i = m[0].child; i; i = next(m, i, &depth))
+					message(m, i, NULL);
+		}
+		puts("</main></html>");
+	}
+	if (prepared && fclose(prepared))
+		die("cannot close temporary response");
 	for (i = 1; i < n; i++) {
 		free(m[i].path);
+		free(m[i].anchor);
 		freeheaders(m[i].h);
 	}
 	free(m);

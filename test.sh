@@ -75,7 +75,7 @@ EOF
 printf '%s\n' "$tmp/leaf" "$tmp/reply" "$tmp/root message" "$tmp/html" \
 	"$tmp/attachment" "$tmp/e" "$tmp/f" "$tmp/duplicate" "$tmp/multipart" |
 	./mailarchive > "$tmp/index.html"
-sed -n 's/^<li id="\([^"]*\)" style="--depth:\([0-9]*\)">.*/\1 \2/p' \
+sed -n 's/^<tr id="\([^"]*\)" style="--depth:\([0-9]*\)">.*/\1 \2/p' \
 	"$tmp/index.html" > "$tmp/threads"
 cat > "$tmp/expected" <<'EOF'
 t-61 0
@@ -108,3 +108,56 @@ if printf '%s\n' "$tmp/missing" | ./mailarchive > "$tmp/bad" 2>/dev/null; then
 	exit 1
 fi
 test ! -s "$tmp/bad"
+
+export MAILARCHIVE_LIST="$tmp/manifest"
+printf '%s\n' "$tmp/root message" "$tmp/reply" "$tmp/leaf" > "$MAILARCHIVE_LIST"
+
+REQUEST_METHOD=GET QUERY_STRING= ./mailarchive > "$tmp/cgi-index"
+grep -q '^Status: 200 OK' "$tmp/cgi-index"
+grep -q '^Content-Type: text/html; charset=utf-8' "$tmp/cgi-index"
+grep -Fq 'href="?id=m-62">Reply' "$tmp/cgi-index"
+grep -Fq '</td><td>Tue, 1 Dec 2026 10:00:00 +0000</td>' "$tmp/cgi-index"
+if grep -Eq '<article|Plain &amp; safe|reply&gt; &amp;' "$tmp/cgi-index"; then
+	exit 1
+fi
+
+REQUEST_METHOD=GET QUERY_STRING=id=m-62 ./mailarchive > "$tmp/cgi-message"
+grep -q '^Status: 200 OK' "$tmp/cgi-message"
+grep -Fq '<article id="m-62"><h1>Reply' "$tmp/cgi-message"
+grep -Fq 'href="?#t-62">Thread index' "$tmp/cgi-message"
+grep -Fq 'href="?id=m-61">Parent message' "$tmp/cgi-message"
+grep -Fq '&lt;reply&gt; &amp; café' "$tmp/cgi-message"
+if grep -Eq '<table|Plain &amp; safe|&lt;leaf&gt;' "$tmp/cgi-message"; then
+	exit 1
+fi
+
+REQUEST_METHOD=GET QUERY_STRING='id=m-not-found' ./mailarchive > "$tmp/cgi-missing"
+grep -q '^Status: 404 Not Found' "$tmp/cgi-missing"
+grep -Fq '<h1>Message not found</h1>' "$tmp/cgi-missing"
+
+REQUEST_METHOD=HEAD QUERY_STRING=id=m-62 ./mailarchive > "$tmp/cgi-head"
+printf 'Status: 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\r\n' > "$tmp/cgi-headers"
+cmp "$tmp/cgi-headers" "$tmp/cgi-head"
+
+REQUEST_METHOD=POST QUERY_STRING= ./mailarchive > "$tmp/cgi-post"
+grep -q '^Status: 405 Method Not Allowed' "$tmp/cgi-post"
+grep -q '^Allow: GET, HEAD' "$tmp/cgi-post"
+
+if REQUEST_METHOD=GET QUERY_STRING= MAILARCHIVE_LIST="$tmp/missing" \
+	./mailarchive > "$tmp/cgi-error" 2>/dev/null; then
+	exit 1
+fi
+grep -q '^Status: 500 Internal Server Error' "$tmp/cgi-error"
+
+printf 'Subject: Broken MIME\nMessage-ID: <z>\nContent-Type: multipart/mixed; boundary=z\n\n--z\nContent-Type: text/\000plain\n\nbody\n--z--\n' \
+	> "$tmp/broken"
+printf '%s\n' "$tmp/broken" >> "$MAILARCHIVE_LIST"
+for method in GET HEAD; do
+	if REQUEST_METHOD="$method" QUERY_STRING=id=m-7a ./mailarchive \
+		> "$tmp/cgi-broken" 2>/dev/null; then
+		exit 1
+	fi
+	printf 'Status: 500 Internal Server Error\r\nContent-Type: text/html; charset=utf-8\r\n\r\n' \
+		> "$tmp/cgi-headers"
+	cmp "$tmp/cgi-headers" "$tmp/cgi-broken"
+done
